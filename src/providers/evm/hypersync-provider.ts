@@ -1,5 +1,5 @@
 import { Log } from 'viem';
-import { EvmProvider } from './provider';
+import { EvmProvider, LIVE_RANGE } from './provider';
 import { Block } from './types';
 import { CheckpointRecord } from '../../stores/checkpoints';
 import { ContractSourceConfig } from '../../types';
@@ -121,8 +121,15 @@ export class HyperSyncEvmProvider extends EvmProvider {
     fromBlock: number,
     toBlock: number
   ): Promise<CheckpointRecord[]> {
-    const sources = this.instance.getCurrentSources(toBlock);
     this.blockCache.clear();
+
+    // With range polling a short range can end at the head, where HyperSync
+    // trails by a few blocks and is rate limited per minute.
+    if (this.instance.isRangePolling && toBlock - fromBlock < LIVE_RANGE) {
+      return super.getCheckpointsRange(fromBlock, toBlock);
+    }
+
+    const sources = this.instance.getCurrentSources(toBlock);
 
     const { logs, blocks } = await this.queryCheckpointsRange(
       fromBlock,

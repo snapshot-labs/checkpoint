@@ -229,6 +229,7 @@ export class CheckpointsStore {
 
       await trx
         .table(Table.Blocks)
+        .where(Fields.Blocks.Indexer, indexer)
         .where(Fields.Blocks.Number, '>', blockNumber)
         .del();
     });
@@ -262,6 +263,30 @@ export class CheckpointsStore {
     }
 
     return blocks[0][Fields.Blocks.Hash];
+  }
+
+  /** Returns the highest stored block, at or below `blockNumber` if given. */
+  public async getLastBlock(
+    indexer: string,
+    blockNumber?: number
+  ): Promise<{ blockNumber: number; hash: string } | null> {
+    const query = this.knex
+      .select(Fields.Blocks.Number, Fields.Blocks.Hash)
+      .from(Table.Blocks)
+      .where(Fields.Blocks.Indexer, indexer)
+      .orderBy(Fields.Blocks.Number, 'desc');
+    if (blockNumber !== undefined) {
+      query.where(Fields.Blocks.Number, '<=', blockNumber);
+    }
+
+    const block = await query.first();
+
+    if (!block) return null;
+
+    return {
+      blockNumber: Number(block[Fields.Blocks.Number]),
+      hash: block[Fields.Blocks.Hash]
+    };
   }
 
   public async removeBlocks(indexer: string): Promise<void> {
