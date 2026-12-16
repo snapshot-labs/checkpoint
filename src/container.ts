@@ -166,6 +166,8 @@ export class Container implements Instance {
 
     this.config.sources.push(source);
     this.cpBlocksCache = [];
+    // With range polling the blocks left of the range were found without it.
+    if (this.isRangePolling) this.preloadedBlocks = [];
   }
 
   public async executeTemplate(
@@ -262,15 +264,13 @@ export class Container implements Instance {
       )
     );
 
-    let blockNum = await this.getStartBlockNum();
-    if (this.isRangePolling) {
-      const stored = await this.store.getLastBlock(this.indexerName);
-      blockNum = (await this.checkStoredBlock(stored, blockNum)) ?? blockNum;
-    }
-
-    this.preloadEndBlock =
-      (await this.indexer.getProvider().getLatestBlockNumber()) -
-      BLOCK_PRELOAD_OFFSET;
+    const blockNum = await this.getStartBlockNum();
+    // With range polling the first poll checks the stored block before
+    // anything is fetched.
+    this.preloadEndBlock = this.isRangePolling
+      ? blockNum - 1
+      : (await this.indexer.getProvider().getLatestBlockNumber()) -
+        BLOCK_PRELOAD_OFFSET;
 
     return this.process(blockNum);
   }
@@ -283,8 +283,17 @@ export class Container implements Instance {
     let currentBlock = blockNum;
 
     while (currentBlock <= this.preloadEndBlock) {
-      const step = providerRange ?? this.preloadStep;
-      const endBlock = Math.min(currentBlock + step, this.preloadEndBlock);
+      // With range polling a range at the head is fetched in one request and
+      // does not change the step used far behind the head.
+      const isHeadRange =
+        this.isRangePolling &&
+        this.preloadEndBlock - currentBlock < MAX_HEAD_RANGE;
+      const endBlock = isHeadRange
+        ? this.preloadEndBlock
+        : Math.min(
+            currentBlock + (providerRange ?? this.preloadStep),
+            this.preloadEndBlock
+          );
       let checkpoints: CheckpointRecord[];
       try {
         this.log.info(
@@ -303,7 +312,7 @@ export class Container implements Instance {
         continue;
       }
 
-      if (!providerRange) {
+      if (!providerRange && !isHeadRange) {
         const increase =
           checkpoints.length > BLOCK_PRELOAD_TARGET
             ? -BLOCK_PRELOAD_STEP
@@ -335,8 +344,12 @@ export class Container implements Instance {
    * latest block.
    *
    * The hash of the last block of a range is read and stored before its logs
-   * are fetched, and compared with the chain on the next poll and at start. If
-   * it changed, some logs may have come from another fork.
+   * are fetched, and compared with the chain on the next poll. If it changed,
+   * some logs may have come from another fork: the indexer rolls back to the
+   * previous range end. It does the same when the stored block is not behind
+   * `blockNumber`: the process stopped in the middle of that range. If the
+   * node does not have the stored block, the poll fails and is tried again: a
+   * missing block says nothing about the chain.
    */
   private async pollRange(blockNumber: number) {
     const provider = this.indexer.getProvider();
@@ -351,8 +364,14 @@ export class Container implements Instance {
     if (latest.blockNumber < blockNumber) return blockNumber;
 
     const stored = await this.store.getLastBlock(this.indexerName);
-    const nextBlock = await this.checkStoredBlock(stored, blockNumber);
-    if (nextBlock !== null) {
+    if (
+      stored &&
+      (stored.blockNumber >= blockNumber ||
+        (await provider.getBlockHash(stored.blockNumber)) !== stored.hash)
+    ) {
+      const nextBlock = await this.handleReorg(
+        Math.min(stored.blockNumber, blockNumber)
+      );
       this.preloadEndBlock = nextBlock - 1;
       return nextBlock;
     }
@@ -376,44 +395,6 @@ export class Container implements Instance {
     this.preloadEndBlock = latest.blockNumber;
 
     return blockNumber;
-  }
-
-  /**
-   * Range polling: if the newest stored block is no longer on the chain, rolls
-   * back and returns the block to continue from. The stored block can be ahead
-   * of `blockNumber`, the next block to index, when the process stopped in the
-   * middle of a range.
-   */
-  private async checkStoredBlock(
-    stored: { blockNumber: number; hash: string } | null,
-    blockNumber: number
-  ) {
-    if (!stored || (await this.isOnChain(stored))) return null;
-
-    return this.handleReorg(Math.min(stored.blockNumber, blockNumber));
-  }
-
-  /**
-   * Whether a stored block is still on the chain. With range polling a block
-   * above the head counts as replaced: the chain got shorter. A block the node
-   * does not have below its head says nothing about the chain.
-   */
-  private async isOnChain(stored: { blockNumber: number; hash: string }) {
-    const provider = this.indexer.getProvider();
-
-    try {
-      return (await provider.getBlockHash(stored.blockNumber)) === stored.hash;
-    } catch (err) {
-      if (
-        this.isRangePolling &&
-        err instanceof BlockNotFoundError &&
-        (await provider.getLatestBlockNumber()) < stored.blockNumber
-      ) {
-        return false;
-      }
-
-      throw err;
-    }
   }
 
   private async process(startBlockNumber: number) {
@@ -488,7 +469,7 @@ export class Container implements Instance {
         this.entityBuffer.beginBlock();
 
         const initialSources = this.getCurrentSources(blockNumber);
-        // With range polling reorgs are detected by checkStoredBlock.
+        // With range polling reorgs are detected by pollRange.
         const parentHash = this.isRangePolling
           ? null
           : await this.getBlockHash(blockNumber - 1);
@@ -635,7 +616,11 @@ export class Container implements Instance {
 
         if (!stored || current - stored.blockNumber > maxGap) {
           lastGoodBlock = current;
-        } else if (await this.isOnChain(stored)) {
+        } else if (
+          (await this.indexer
+            .getProvider()
+            .getBlockHash(stored.blockNumber)) === stored.hash
+        ) {
           lastGoodBlock = stored.blockNumber;
         } else {
           current = stored.blockNumber - 1;

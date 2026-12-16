@@ -20,6 +20,7 @@ import { createLogger } from '../../src/utils/logger';
 
 const INDEXER = 'test';
 const CONTRACT = '0x01';
+const CHILD = '0x02';
 const log = createLogger({ level: 'silent' });
 
 /** Number of random chains per test, raise it with SEEDS=1000 for a longer run. */
@@ -73,6 +74,12 @@ type Options = {
   checkpoints?: number[];
   /** Blocks the node has no hash for, whatever its head. */
   missing?: number[];
+  /**
+   * The writer of block `at` adds the source CHILD from block `start`. The
+   * events of `blocks` are from CHILD: a range only has them once CHILD is a
+   * source. With `fails` the block fails once after adding the source.
+   */
+  template?: { at: number; start: number; blocks: number[]; fails?: boolean };
 };
 
 /**
@@ -106,8 +113,8 @@ buffer.reset = () => {
 class FakeProvider extends BaseProvider {
   ranges: [number, number][] = [];
   processed: number[] = [];
-  /** Whether the hook and the crash of the options happened. */
-  fired = { hook: false, crash: false };
+  /** Whether the hook, the crash and the failure of the options happened. */
+  fired = { hook: false, crash: false, failure: false };
   done: Promise<void>;
   private finish!: () => void;
   requests = { latest: 0, hash: 0, range: 0, block: 0 };
@@ -159,6 +166,10 @@ class FakeProvider extends BaseProvider {
   }
 
   async getLatestBlockNumber() {
+    if (this.instance.isRangePolling) {
+      throw new Error('not used with range polling');
+    }
+
     return this.chain.head;
   }
 
@@ -173,8 +184,8 @@ class FakeProvider extends BaseProvider {
     await this.request('hash');
     const hash = this.chain.hashes[blockNumber];
     if (!hash || this.options.missing?.includes(blockNumber)) {
-      // block by block the indexer waits for the block: time passes
-      if (!this.options.rangePolling) await this.idle();
+      // the indexer waits for the block: time passes
+      await this.idle();
       throw new BlockNotFoundError();
     }
 
@@ -183,6 +194,8 @@ class FakeProvider extends BaseProvider {
 
   async getCheckpointsRange(fromBlock: number, toBlock: number) {
     this.ranges.push([fromBlock, toBlock]);
+    // like the EVM provider, which drops the logs of an earlier range
+    if (this.options.rangePolling) this.preloaded.clear();
     await this.request('range');
     if (toBlock > this.chain.head) {
       // the chain got shorter: time passes while the request is retried
@@ -190,10 +203,14 @@ class FakeProvider extends BaseProvider {
       throw new Error('block not available');
     }
 
+    const hasChild = this.instance
+      .getCurrentSources(toBlock)
+      .some(source => source.contract === CHILD);
     const checkpoints: { blockNumber: number; contractAddress: string }[] = [];
     for (let block = fromBlock; block <= toBlock; block++) {
       const event = this.chain.events.get(block);
       if (!event) continue;
+      if (this.options.template?.blocks.includes(block) && !hasChild) continue;
 
       this.preloaded.set(block, [...(this.preloaded.get(block) ?? []), event]);
       checkpoints.push({ blockNumber: block, contractAddress: CONTRACT });
@@ -209,6 +226,16 @@ class FakeProvider extends BaseProvider {
     }
 
     await this.request('block');
+    const { template } = this.options;
+    if (template?.at === blockNumber) {
+      await this.instance
+        .getWriterHelpers()
+        .executeTemplate('Child', { contract: CHILD, start: template.start });
+      if (template.fails && !this.fired.failure) {
+        this.fired.failure = true;
+        throw new Error('writer failed');
+      }
+    }
     const chainEvent = this.chain.events.get(blockNumber);
     const events =
       this.preloaded.get(blockNumber) ?? (chainEvent ? [chainEvent] : []);
@@ -292,6 +319,7 @@ function createContainer(
       network_node_url: 'http://localhost',
       fetch_interval: 1,
       sources: [{ contract: CONTRACT, start: 1, events: [] }],
+      templates: { Child: { events: [] } },
       ...config
     },
     new FakeIndexer(
@@ -403,7 +431,7 @@ describe('Container', () => {
   });
 
   describe('range polling', () => {
-    it('follows the head with one range per poll and only fetches blocks with events', async () => {
+    it('follows the head range by range and only fetches blocks with events', async () => {
       const env = await createEnv();
       const chain = createChain();
 
@@ -434,6 +462,39 @@ describe('Container', () => {
         range: 4,
         block: 7
       });
+    });
+
+    it('fetches a range at the head in one request and keeps the preload step', async () => {
+      const env = await createEnv();
+      const chain = createChain();
+      let provider!: FakeProvider;
+      const container = createContainer(
+        env,
+        { range_polling: true },
+        instance => {
+          provider = new FakeProvider(
+            instance,
+            chain,
+            [c => c.mine(60), ...quiet],
+            { rangePolling: true }
+          );
+          return provider;
+        }
+      );
+      container['preloadStep'] = 10;
+
+      await container.resetMetadata();
+      await Promise.race([container.start(), provider.done]);
+
+      await expectCanonical(env, chain);
+      expect(provider.ranges).toEqual([
+        [1, 100],
+        [39, 100],
+        [101, 102],
+        [103, 103],
+        [104, 105]
+      ]);
+      expect(container['preloadStep']).toBe(10);
     });
 
     it('saves progress when a range has no events', async () => {
@@ -587,36 +648,66 @@ describe('Container', () => {
       await expectCanonical(env, chain);
     });
 
-    it('never moves progress forward when rolling back after two crashes in the middle of a range', async () => {
+    it('does a range again from the previous range end after a crash in the middle of it', async () => {
       const env = await createEnv();
       const chain = createChain();
 
       // range 44 to 48: progress saved after block 45, dies before block 46
-      const first = await run(
+      const crashed = await run(
         env,
         chain,
         [c => c.mine(3), c => c.mine(5, [2, 3, 4])],
         { rangePolling: true, slow: [45], crash: { on: 'block', at: 6 } }
       );
-      expect(first.fired.crash).toBe(true);
+      expect(crashed.fired.crash).toBe(true);
+      expect(await getLastIndexedBlock(env)).toBe(45);
       expect(await getStoredBlocks(env)).toEqual([0, 43, 48]);
 
-      // range 46 to 50: progress saved after block 46, dies before block 47
+      // the chain did not change, but the hash of 48 was stored for a range
+      // that was not finished: it says nothing about blocks handled later
       chain.mine(2);
-      const second = await run(env, chain, [() => {}], {
-        rangePolling: true,
-        slow: [46],
-        crash: { on: 'block', at: 2 }
-      });
-      expect(second.fired.crash).toBe(true);
-      expect(await getLastIndexedBlock(env)).toBe(46);
-      expect(await getStoredBlocks(env)).toEqual([0, 43, 48, 50]);
-
-      // block 48 is still on the chain, but block 47 was never handled
-      chain.reorg(1, 1);
-      await run(env, chain, quiet, { rangePolling: true });
+      const provider = await run(env, chain, quiet, { rangePolling: true });
 
       expect(env.rollbacks).toEqual([43]);
+      expect(provider.ranges[0][0]).toBe(44);
+      await expectCanonical(env, chain);
+    });
+
+    it('never moves progress forward when the stored block is far ahead of it', async () => {
+      const env = await createEnv();
+      const chain = new Chain();
+      chain.mine(200, [160, 180]);
+
+      // not a state range polling leaves behind: no stored block near progress
+      await env.store.setMetadata(INDEXER, MetadataId.LastIndexedBlock, 150);
+      await env.store.setBlockHash(INDEXER, 200, chain.hashes[200]);
+
+      await run(env, chain, settle, { rangePolling: true });
+
+      expect(env.rollbacks).toEqual([150]);
+      await expectCanonical(env, chain);
+    });
+
+    it('waits during a rollback for a stored block the node does not have', async () => {
+      const env = await createEnv();
+      const chain = createChain();
+
+      await run(
+        env,
+        chain,
+        [c => c.mine(3), c => c.mine(2, [2]), c => c.mine(3, [1])],
+        { rangePolling: true }
+      );
+      expect(await getStoredBlocks(env)).toEqual([0, 43, 45, 48]);
+
+      // 48 was replaced, the node does not have 45: nothing is rolled back
+      chain.reorg(1, 3, [1]);
+      await run(env, chain, settle, { rangePolling: true, missing: [45] });
+      expect(env.rollbacks).toEqual([]);
+      expect(await getLastIndexedBlock(env)).toBe(48);
+
+      await run(env, chain, settle, { rangePolling: true });
+      expect(env.rollbacks).toEqual([45]);
       await expectCanonical(env, chain);
     });
 
@@ -632,11 +723,11 @@ describe('Container', () => {
       });
 
       expect(provider.processed).toEqual([5, 8, 30, 38, 100, 120]);
-      expect(provider.ranges[0]).toEqual([1, 90]);
+      expect(provider.ranges[0]).toEqual([1, 92]);
       await expectCanonical(env, chain);
     });
 
-    it('rolls back without waiting when the chain is shorter than the stored range ends', async () => {
+    it('waits at start while the chain is shorter than the stored range ends', async () => {
       const env = await createEnv();
       const chain = createChain();
 
@@ -648,7 +739,8 @@ describe('Container', () => {
       );
       expect(await getStoredBlocks(env)).toEqual([0, 43, 45, 48]);
 
-      // the chain now ends at 44, below two stored range ends, and stays there
+      // the chain now ends at 44, below two stored range ends, and stays
+      // there: this looks the same as a node that is behind
       chain.reorg(5, 1, [1]);
       await run(
         env,
@@ -658,11 +750,19 @@ describe('Container', () => {
       );
 
       expect(chain.head).toBe(44);
+      expect(env.rollbacks).toEqual([]);
+      expect(await getLastIndexedBlock(env)).toBe(48);
+
+      // the stored range ends can be checked once the chain is past them
+      await run(env, chain, [c => c.mine(5), ...settle], {
+        rangePolling: true
+      });
+
       expect(env.rollbacks).toEqual([43]);
       await expectCanonical(env, chain);
     });
 
-    it('does not roll back when the node does not have a stored block below its head', async () => {
+    it('does not roll back when the node does not have a stored block', async () => {
       const env = await createEnv();
       const chain = createChain();
       const options = { rangePolling: true, missing: [45] };
@@ -677,15 +777,36 @@ describe('Container', () => {
       expect(await getLastIndexedBlock(env)).toBe(45);
 
       // at start
-      expect(run(env, chain, quiet, options)).rejects.toBeInstanceOf(
-        BlockNotFoundError
-      );
+      await run(env, chain, quiet, options);
       expect(env.rollbacks).toEqual([]);
+      expect(await getLastIndexedBlock(env)).toBe(45);
 
       await run(env, chain, quiet, { rangePolling: true });
       expect(env.rollbacks).toEqual([]);
       await expectCanonical(env, chain);
     });
+
+    for (const [name, template] of [
+      ['from a later block', { start: 7 }],
+      ['in a block that fails once', { start: 5, fails: true }]
+    ] as const) {
+      it(`fetches the rest of a range again when a block adds a source ${name}`, async () => {
+        const env = await createEnv();
+        const chain = createChain();
+
+        // the event of block 8 is from the source that block 5 adds
+        const provider = await run(env, chain, quiet, {
+          rangePolling: true,
+          template: { at: 5, blocks: [8], ...template }
+        });
+
+        await expectCanonical(env, chain);
+        expect(provider.ranges.slice(0, 2)).toEqual([
+          [1, 42],
+          [6, 42]
+        ]);
+      });
+    }
 
     it('is ignored with tx_fn, global_events or optimistic_indexing', async () => {
       const env = await createEnv();
@@ -728,19 +849,19 @@ describe('Container', () => {
       });
 
       chain.mine(152);
-      const provider = await run(env, chain, quiet, {
+      const provider = await run(env, chain, settle, {
         rangePolling: true,
-        hook: { on: 'range', at: 1, run: c => c.reorg(154, 160, [2, 100]) }
+        hook: { on: 'range', at: 1, run: c => c.reorg(156, 160, [2, 100]) }
       });
 
       expect(provider.fired.hook).toBe(true);
       expect(env.rollbacks).toEqual([43]);
-      // the initial preload (in two parts, block 143 has an event), then a
-      // range that stops 50 blocks short of the head because the indexer is
-      // far behind after the rollback
+      // the catch up (in two parts, block 143 has an event), then a range
+      // that stops 50 blocks short of the head because the indexer is far
+      // behind after the rollback
       expect(provider.ranges.slice(0, 3)).toEqual([
-        [46, 147],
-        [144, 147],
+        [46, 149],
+        [144, 149],
         [44, 156]
       ]);
       await expectCanonical(env, chain);

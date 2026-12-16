@@ -123,10 +123,14 @@ export class HyperSyncEvmProvider extends EvmProvider {
   ): Promise<CheckpointRecord[]> {
     this.blockCache.clear();
 
-    // With range polling a short range can end at the head, where HyperSync
-    // trails by a few blocks and is rate limited per minute.
-    if (this.instance.isRangePolling && toBlock - fromBlock < LIVE_RANGE) {
-      return super.getCheckpointsRange(fromBlock, toBlock);
+    if (this.instance.isRangePolling) {
+      // A short range can end at the head, where HyperSync trails by a few
+      // blocks and is rate limited per minute.
+      if (toBlock - fromBlock < LIVE_RANGE) {
+        return super.getCheckpointsRange(fromBlock, toBlock);
+      }
+
+      this.logsCache.clear();
     }
 
     const sources = this.instance.getCurrentSources(toBlock);

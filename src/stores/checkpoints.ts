@@ -430,7 +430,7 @@ export class CheckpointsStore {
 
     return data.map(row => ({
       contractAddress: row[Fields.TemplateSources.ContractAddress],
-      startBlock: row[Fields.TemplateSources.StartBlock],
+      startBlock: Number(row[Fields.TemplateSources.StartBlock]),
       template: row[Fields.TemplateSources.Template]
     }));
   }
