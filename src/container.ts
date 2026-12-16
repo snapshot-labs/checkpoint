@@ -31,6 +31,12 @@ const BLOCK_RELOAD_MIN_RANGE = 10;
 const BLOCK_PRELOAD_STEP = 100;
 const BLOCK_PRELOAD_TARGET = 10;
 const BLOCK_PRELOAD_OFFSET = 50;
+/**
+ * With range polling, an indexer more than this many blocks behind catches up
+ * like the initial preload. A range that ends at the head is never longer, so
+ * this is also how far a rollback looks for the previous range end.
+ */
+const MAX_HEAD_RANGE = BLOCK_PRELOAD_OFFSET * 2;
 
 const CHECK_LATEST_BLOCK_INTERVAL = 50;
 
@@ -100,6 +106,15 @@ export class Container implements Instance {
     });
   }
 
+  public get isRangePolling() {
+    return (
+      !!this.config.range_polling &&
+      !this.config.tx_fn &&
+      !this.config.global_events &&
+      !this.config.optimistic_indexing
+    );
+  }
+
   public get sourceContracts() {
     return this.indexer
       .getProvider()
@@ -151,6 +166,8 @@ export class Container implements Instance {
 
     this.config.sources.push(source);
     this.cpBlocksCache = [];
+    // With range polling the blocks left of the range were found without it.
+    if (this.isRangePolling) this.preloadedBlocks = [];
   }
 
   public async executeTemplate(
@@ -203,6 +220,11 @@ export class Container implements Instance {
   }
 
   public async setBlockHash(blockNum: number, hash: string) {
+    // With range polling a block is fetched after its logs, so its hash says
+    // nothing about the chain those logs came from. pollRange stores the hash
+    // of the range end instead.
+    if (this.isRangePolling) return;
+
     this.blockHashCache = { blockNumber: blockNum, hash };
 
     this.entityBuffer.setBlockHash(blockNum, hash);
@@ -243,9 +265,12 @@ export class Container implements Instance {
     );
 
     const blockNum = await this.getStartBlockNum();
-    this.preloadEndBlock =
-      (await this.indexer.getProvider().getLatestBlockNumber()) -
-      BLOCK_PRELOAD_OFFSET;
+    // With range polling the first poll checks the stored block before
+    // anything is fetched.
+    this.preloadEndBlock = this.isRangePolling
+      ? blockNum - 1
+      : (await this.indexer.getProvider().getLatestBlockNumber()) -
+        BLOCK_PRELOAD_OFFSET;
 
     return this.process(blockNum);
   }
@@ -258,8 +283,17 @@ export class Container implements Instance {
     let currentBlock = blockNum;
 
     while (currentBlock <= this.preloadEndBlock) {
-      const step = providerRange ?? this.preloadStep;
-      const endBlock = Math.min(currentBlock + step, this.preloadEndBlock);
+      // With range polling a range at the head is fetched in one request and
+      // does not change the step used far behind the head.
+      const isHeadRange =
+        this.isRangePolling &&
+        this.preloadEndBlock - currentBlock < MAX_HEAD_RANGE;
+      const endBlock = isHeadRange
+        ? this.preloadEndBlock
+        : Math.min(
+            currentBlock + (providerRange ?? this.preloadStep),
+            this.preloadEndBlock
+          );
       let checkpoints: CheckpointRecord[];
       try {
         this.log.info(
@@ -278,7 +312,7 @@ export class Container implements Instance {
         continue;
       }
 
-      if (!providerRange) {
+      if (!providerRange && !isHeadRange) {
         const increase =
           checkpoints.length > BLOCK_PRELOAD_TARGET
             ? -BLOCK_PRELOAD_STEP
@@ -304,6 +338,65 @@ export class Container implements Instance {
     return null;
   }
 
+  /**
+   * Range polling: every block before `blockNumber` is handled. Saves that
+   * progress, waits one fetch interval, then moves the preload range up to the
+   * latest block.
+   *
+   * The hash of the last block of a range is read and stored before its logs
+   * are fetched, and compared with the chain on the next poll. If it changed,
+   * some logs may have come from another fork: the indexer rolls back to the
+   * previous range end. It does the same when the stored block is not behind
+   * `blockNumber`: the process stopped in the middle of that range. If the
+   * node does not have the stored block, the poll fails and is tried again: a
+   * missing block says nothing about the chain.
+   */
+  private async pollRange(blockNumber: number) {
+    const provider = this.indexer.getProvider();
+    const lastBlock = blockNumber - 1;
+
+    await this.setLastIndexedBlock(lastBlock);
+    await this.flushBuffer(blockNumber);
+
+    await sleep(this.config.fetch_interval || DEFAULT_FETCH_INTERVAL);
+
+    const latest = await provider.getLatestBlock();
+    if (latest.blockNumber < blockNumber) return blockNumber;
+
+    const stored = await this.store.getLastBlock(this.indexerName);
+    if (
+      stored &&
+      (stored.blockNumber >= blockNumber ||
+        (await provider.getBlockHash(stored.blockNumber)) !== stored.hash)
+    ) {
+      const nextBlock = await this.handleReorg(
+        Math.min(stored.blockNumber, blockNumber)
+      );
+      this.preloadEndBlock = nextBlock - 1;
+      return nextBlock;
+    }
+
+    // Far behind: catch up like the initial preload, short of the head.
+    if (latest.blockNumber - lastBlock > MAX_HEAD_RANGE) {
+      this.preloadEndBlock = latest.blockNumber - BLOCK_PRELOAD_OFFSET;
+      return blockNumber;
+    }
+
+    // Nothing is stored for the block the range starts after (first poll, or
+    // after catching up): a later rollback must have a block to stop at.
+    if (lastBlock >= 0 && (stored?.blockNumber ?? -1) < lastBlock) {
+      this.entityBuffer.setBlockHash(
+        lastBlock,
+        await provider.getBlockHash(lastBlock)
+      );
+    }
+
+    this.entityBuffer.setBlockHash(latest.blockNumber, latest.hash);
+    this.preloadEndBlock = latest.blockNumber;
+
+    return blockNumber;
+  }
+
   private async process(startBlockNumber: number) {
     let blockNumber = startBlockNumber;
 
@@ -313,13 +406,22 @@ export class Container implements Instance {
 
       if (!this.config.tx_fn && !this.config.global_events) {
         try {
-          checkpointBlock = await this.getNextCheckpointBlock(blockNumber);
+          // With range polling the checkpoints list is not used: it can be
+          // stale for blocks that were not final when it was written.
+          if (!this.isRangePolling) {
+            checkpointBlock = await this.getNextCheckpointBlock(blockNumber);
+          }
 
           if (checkpointBlock) {
             blockNumber = checkpointBlock;
           } else if (blockNumber <= this.preloadEndBlock) {
             preloadedBlock = await this.preload(blockNumber);
             blockNumber = preloadedBlock || this.preloadEndBlock + 1;
+          }
+
+          if (this.isRangePolling && !preloadedBlock) {
+            blockNumber = await this.pollRange(blockNumber);
+            continue;
           }
         } catch (err) {
           this.log.error(
@@ -367,7 +469,10 @@ export class Container implements Instance {
         this.entityBuffer.beginBlock();
 
         const initialSources = this.getCurrentSources(blockNumber);
-        const parentHash = await this.getBlockHash(blockNumber - 1);
+        // With range polling reorgs are detected by pollRange.
+        const parentHash = this.isRangePolling
+          ? null
+          : await this.getBlockHash(blockNumber - 1);
         const nextBlockNumber = await this.indexer
           .getProvider()
           .processBlock(blockNumber, parentHash);
@@ -498,22 +603,27 @@ export class Container implements Instance {
 
     await this.flushBuffer(blockNumber);
 
+    // A block without a stored hash was preloaded far behind the head and
+    // counts as good. With range polling blocks at the head have no stored
+    // hash either: the walk goes back to the previous range end.
+    const maxGap = this.isRangePolling ? MAX_HEAD_RANGE : 0;
+
     let current = blockNumber - 1;
     let lastGoodBlock: null | number = null;
     while (lastGoodBlock === null) {
       try {
-        const storedBlockHash = await this.store.getBlockHash(
-          this.indexerName,
-          current
-        );
-        const currentBlockHash = await this.indexer
-          .getProvider()
-          .getBlockHash(current);
+        const stored = await this.store.getLastBlock(this.indexerName, current);
 
-        if (storedBlockHash === null || storedBlockHash === currentBlockHash) {
+        if (!stored || current - stored.blockNumber > maxGap) {
           lastGoodBlock = current;
+        } else if (
+          (await this.indexer
+            .getProvider()
+            .getBlockHash(stored.blockNumber)) === stored.hash
+        ) {
+          lastGoodBlock = stored.blockNumber;
         } else {
-          current -= 1;
+          current = stored.blockNumber - 1;
         }
       } catch (err) {
         this.log.error(

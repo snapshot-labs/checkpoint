@@ -1,6 +1,6 @@
 import { createServer, Server } from 'http';
 import { afterEach, describe, expect, it, spyOn } from 'bun:test';
-import { InvalidParamsRpcError } from 'viem';
+import { InvalidParamsRpcError, keccak256, stringToBytes } from 'viem';
 import { HyperSyncEvmProvider } from './hypersync-provider';
 import { EvmProvider } from './provider';
 import { createLogger } from '../../utils/logger';
@@ -66,6 +66,20 @@ describe('EvmProvider.getBlockHash', () => {
   });
 });
 
+describe('EvmProvider.getLatestBlock', () => {
+  it('should return the number and hash of the latest block', async () => {
+    const { params } = await createProviderFixture({
+      result: { number: '0x3e8', hash: '0xabc', transactions: [] }
+    });
+    const provider = new EvmProvider(params);
+
+    expect(await provider.getLatestBlock()).toEqual({
+      blockNumber: 1000,
+      hash: '0xabc'
+    });
+  });
+});
+
 describe('EvmProvider.processBlock', () => {
   it('should throw checkpoint BlockNotFoundError when the block is missing', async () => {
     const { infoSpy, errorSpy, params } =
@@ -113,5 +127,250 @@ describe('HyperSyncEvmProvider.processBlock', () => {
     );
 
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('getCheckpointsRange', () => {
+  const RPC_URL = 'http://rpc.test';
+  const SOURCE = {
+    contract: '0x0000000000000000000000000000000000000001',
+    start: 1,
+    events: [{ name: 'Event()', fn: 'fn' }]
+  };
+
+  /**
+   * Answers every logs request with `logs` and every block request with
+   * `block`, and records what was asked.
+   */
+  function mockNetwork(
+    logs: unknown[] | ((request: string) => unknown[]) = [],
+    block?: unknown
+  ) {
+    const requests: string[] = [];
+    const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (
+      input: string | Request,
+      init?: RequestInit
+    ) => {
+      const request = new Request(input, init);
+      const body = await request.json();
+
+      if (!request.url.startsWith(RPC_URL)) {
+        requests.push(`hypersync ${body.from_block}-${body.to_block - 1}`);
+        return Response.json({ next_block: body.to_block, data: [] });
+      }
+
+      if (body.method === 'eth_getLogs') {
+        const [{ fromBlock, toBlock, blockHash }] = body.params;
+        requests.push(
+          blockHash
+            ? `rpc hash ${blockHash}`
+            : `rpc ${Number(fromBlock)}-${Number(toBlock)}`
+        );
+      }
+
+      return Response.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        result:
+          body.method === 'eth_chainId'
+            ? '0x1'
+            : body.method === 'eth_getBlockByNumber'
+              ? block
+              : typeof logs === 'function'
+                ? logs(requests[requests.length - 1])
+                : logs
+      });
+    }) as unknown as typeof fetch);
+
+    return { requests, fetchSpy };
+  }
+
+  function createParams(isRangePolling = false) {
+    return {
+      instance: {
+        config: { network_node_url: RPC_URL },
+        isRangePolling,
+        getCurrentSources: () => [SOURCE],
+        getWriterHelpers: () => ({}),
+        insertCheckpoints: () => {},
+        setBlockHash: () => {},
+        setLastIndexedBlock: () => {}
+      } as unknown as Instance,
+      log: createLogger({ level: 'silent' }),
+      writers: { fn: async () => {} },
+      apiToken: 'test-token'
+    };
+  }
+
+  let fetchSpy: ReturnType<typeof mockNetwork>['fetchSpy'] | undefined;
+
+  afterEach(() => {
+    fetchSpy?.mockRestore();
+  });
+
+  it('should use HyperSync for the whole range without range polling', async () => {
+    const network = mockNetwork();
+    fetchSpy = network.fetchSpy;
+    const provider = new HyperSyncEvmProvider(createParams());
+
+    await provider.getCheckpointsRange(1000, 1005);
+
+    expect(network.requests).toEqual(['hypersync 1000-1005']);
+  });
+
+  it('should fetch short ranges over rpc with range polling', async () => {
+    const network = mockNetwork();
+    fetchSpy = network.fetchSpy;
+    const provider = new HyperSyncEvmProvider(createParams(true));
+
+    await provider.getCheckpointsRange(1000, 1005);
+    await provider.getCheckpointsRange(1, 1000);
+    await provider.getCheckpointsRange(1, 1001);
+
+    expect(network.requests).toEqual([
+      'rpc 1000-1005',
+      'rpc 1-1000',
+      'hypersync 1-1001'
+    ]);
+  });
+
+  it('should only drop logs of an earlier range with range polling', async () => {
+    const network = mockNetwork([
+      { address: SOURCE.contract, blockNumber: '0x5', topics: [], data: '0x' }
+    ]);
+    fetchSpy = network.fetchSpy;
+
+    for (const [isRangePolling, count] of [
+      [false, 2],
+      [true, 1]
+    ] as const) {
+      const provider = new EvmProvider(createParams(isRangePolling));
+      await provider.getCheckpointsRange(1, 10);
+      await provider.getCheckpointsRange(1, 10);
+
+      expect(provider['logsCache'].get(5n)).toHaveLength(count);
+    }
+
+    // also when the new range is fetched from HyperSync
+    const provider = new HyperSyncEvmProvider(createParams(true));
+    await provider.getCheckpointsRange(1, 10);
+    expect(provider['logsCache'].size).toBe(1);
+    await provider.getCheckpointsRange(1, 1001);
+    expect(provider['logsCache'].size).toBe(0);
+  });
+
+  const BLOCK = { number: '0x5', hash: '0x0b', transactions: [] };
+  const createLog = (address: string, blockHash: string) => ({
+    address,
+    blockNumber: '0x5',
+    blockHash,
+    transactionHash: '0x01',
+    topics: [keccak256(stringToBytes('Event()'))],
+    data: '0x'
+  });
+
+  it('should fetch the logs by block hash when the preloaded ones are from another block', async () => {
+    let byHash = '0x0b';
+    const network = mockNetwork(
+      request => [
+        createLog(SOURCE.contract, request.includes('hash') ? byHash : '0x0a')
+      ],
+      BLOCK
+    );
+    fetchSpy = network.fetchSpy;
+
+    // without range polling the logs are used as they are
+    const blockByBlock = new EvmProvider(createParams());
+    await blockByBlock.getCheckpointsRange(1, 10);
+    expect(await blockByBlock.processBlock(5, null)).toBe(6);
+    expect(network.requests.splice(0)).toEqual(['rpc 1-10']);
+
+    const provider = new EvmProvider(createParams(true));
+    await provider.getCheckpointsRange(1, 10);
+    await expect(provider.processBlock(5, null)).rejects.toThrow(
+      'logs are from another block'
+    );
+    expect(await provider.processBlock(5, null)).toBe(6);
+    expect(network.requests.splice(0)).toEqual(['rpc 1-10', 'rpc hash 0x0b']);
+
+    // logs by block hash are checked too
+    byHash = '0x0a';
+    await expect(provider.processBlock(5, null)).rejects.toThrow(
+      'logs are from another block'
+    );
+  });
+
+  it('should fetch the logs of a source added in the block by block hash with range polling', async () => {
+    const [OTHER, CHILD] = [2, 3].map(id => ({
+      ...SOURCE,
+      contract: `${SOURCE.contract.slice(0, -1)}${id}`
+    }));
+    let byHash = '0x0b';
+    const createLogs = (sources: (typeof SOURCE)[], blockHash = '0x0b') =>
+      sources.map(({ contract }) => createLog(contract, blockHash));
+    const network = mockNetwork(
+      request =>
+        request === 'rpc 1-10'
+          ? createLogs([SOURCE, OTHER])
+          : request === 'rpc 5-5'
+            ? createLogs([CHILD])
+            : createLogs([SOURCE, OTHER, CHILD], byHash),
+      BLOCK
+    );
+    fetchSpy = network.fetchSpy;
+
+    const handle = async (isRangePolling: boolean) => {
+      const params = createParams(isRangePolling);
+      const sources = [SOURCE, OTHER];
+      const handled: string[] = [];
+      const provider = new EvmProvider({
+        ...params,
+        instance: {
+          ...params.instance,
+          getCurrentSources: () => [...sources]
+        } as unknown as Instance,
+        writers: {
+          fn: async ({ rawEvent }) => {
+            handled.push(rawEvent?.address);
+            if (sources.length === 2) sources.push(CHILD);
+          }
+        }
+      });
+
+      await provider.getCheckpointsRange(1, 10);
+      await provider.processBlock(5, null);
+
+      return { handled, requests: network.requests.splice(0) };
+    };
+
+    expect(await handle(false)).toEqual({
+      handled: [SOURCE, OTHER, CHILD].map(source => source.contract),
+      requests: ['rpc 1-10', 'rpc 5-5']
+    });
+    expect(await handle(true)).toEqual({
+      handled: [SOURCE, OTHER, CHILD].map(source => source.contract),
+      requests: ['rpc 1-10', 'rpc hash 0x0b']
+    });
+
+    byHash = '0x0a';
+    await expect(handle(true)).rejects.toThrow('logs are from another block');
+  });
+
+  it('should only set a timeout on short range requests with range polling', async () => {
+    const network = mockNetwork();
+    fetchSpy = network.fetchSpy;
+    const timeoutSpy = spyOn(AbortSignal, 'timeout');
+
+    await new EvmProvider(createParams()).getCheckpointsRange(1, 10);
+    await new EvmProvider(createParams(true)).getCheckpointsRange(1, 1001);
+    expect(timeoutSpy).not.toHaveBeenCalled();
+
+    await new EvmProvider(createParams(true)).getCheckpointsRange(1, 1000);
+    expect(timeoutSpy).toHaveBeenCalledWith(30000);
+    expect(network.fetchSpy.mock.calls.at(-1)?.[1]?.signal).toBe(
+      timeoutSpy.mock.results[0].value
+    );
+
+    timeoutSpy.mockRestore();
   });
 });

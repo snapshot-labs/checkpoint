@@ -34,6 +34,13 @@ type GetLogsBlockRangeFilter = {
  */
 const CLIENT_TIMEOUT = 5 * 1000;
 
+/**
+ * With range polling, ranges of up to this many blocks are on the live path:
+ * their logs requests get a timeout.
+ */
+export const LIVE_RANGE = 1000;
+const LIVE_RANGE_TIMEOUT = 30 * 1000;
+
 const MAX_BLOCKS_PER_REQUEST = 10000;
 
 export class EvmProvider extends BaseProvider {
@@ -79,6 +86,12 @@ export class EvmProvider extends BaseProvider {
     const blockNumber = await this.client.getBlockNumber();
 
     return Number(blockNumber);
+  }
+
+  async getLatestBlock() {
+    const block = await this.client.getBlock();
+
+    return { blockNumber: Number(block.number), hash: block.hash };
   }
 
   async getBlockHash(blockNumber: number) {
@@ -297,11 +310,21 @@ export class EvmProvider extends BaseProvider {
             'new sources added, fetching missing logs'
           );
 
-          const newSourcesLogs = await this.getLogsForSources({
-            fromBlock: blockNumber,
-            toBlock: blockNumber,
-            sources: newSources
-          });
+          // With range polling the logs are fetched by block hash, as block
+          // by block: a range can be answered from another fork.
+          const newSourcesLogs =
+            this.instance.isRangePolling && block?.hash
+              ? (await this._getLogs({ blockHash: block.hash })).filter(log =>
+                  newSources.some(source =>
+                    this.compareAddress(source.contract, log.address)
+                  )
+                )
+              : await this.getLogsForSources({
+                  fromBlock: blockNumber,
+                  toBlock: blockNumber,
+                  sources: newSources
+                });
+          this.checkBlockHash(newSourcesLogs, block?.hash);
 
           logs = logs.concat(newSourcesLogs);
         }
@@ -334,6 +357,8 @@ export class EvmProvider extends BaseProvider {
         blockHash
       });
     }
+
+    this.checkBlockHash(events, blockHash);
 
     return {
       isPreloaded,
@@ -375,6 +400,11 @@ export class EvmProvider extends BaseProvider {
     if ('blockHash' in filter) {
       signal = AbortSignal.timeout(CLIENT_TIMEOUT);
       params.blockHash = filter.blockHash;
+    } else if (
+      this.instance.isRangePolling &&
+      filter.toBlock - filter.fromBlock < LIVE_RANGE
+    ) {
+      signal = AbortSignal.timeout(LIVE_RANGE_TIMEOUT);
     }
 
     if ('fromBlock' in filter) {
@@ -487,6 +517,10 @@ export class EvmProvider extends BaseProvider {
     fromBlock: number,
     toBlock: number
   ): Promise<CheckpointRecord[]> {
+    // With range polling logs left from an earlier range can be from a
+    // replaced block.
+    if (this.instance.isRangePolling) this.logsCache.clear();
+
     const events = await this.getLogsForSources({
       fromBlock,
       toBlock,
@@ -515,6 +549,21 @@ export class EvmProvider extends BaseProvider {
     }
 
     return this.sourceHashes.get(eventName) as string;
+  }
+
+  /**
+   * With range polling the logs of a block are fetched by range, before the
+   * block. If they are from another block, the block fails and the next try
+   * fetches its logs by block hash.
+   */
+  private checkBlockHash(logs: Log[], blockHash?: string | null) {
+    if (
+      this.instance.isRangePolling &&
+      blockHash &&
+      logs.some(log => log.blockHash !== blockHash)
+    ) {
+      throw new Error('logs are from another block');
+    }
   }
 
   compareAddress(a: string, b: string) {

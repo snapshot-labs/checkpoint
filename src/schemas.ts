@@ -21,6 +21,20 @@ export const checkpointConfigSchema = z.object({
   network_node_url: z.string().url(),
   optimistic_indexing: z.boolean().optional(),
   fetch_interval: z.number().optional(),
+  /**
+   * Follow the head with one logs query per fetch interval instead of fetching
+   * every block. Meant for networks with fast blocks, where fetching every
+   * block costs many requests. EVM only. Ignored when tx_fn, global_events or
+   * optimistic_indexing is used.
+   *
+   * The node must answer the requests of one poll from one view of the chain,
+   * and refuse a logs query for a range it does not fully have. A load
+   * balancer over nodes at different heights or on different forks can lose
+   * events. After a reorg the blocks since the previous poll are handled
+   * again, so writers must not have side effects outside the entities. The
+   * checkpoints list is not used.
+   */
+  range_polling: z.boolean().optional(),
   start: z.number().gte(0).optional(),
   tx_fn: z.string().optional(),
   global_events: z.array(contractEventConfigSchema).optional(),

@@ -106,6 +106,38 @@ describe('CheckpointsStore', () => {
       expect(result).toBeNull();
     });
 
+    it('should retrieve the last block, at or below a block number if given', async () => {
+      expect(await store.getLastBlock(INDEXER, 5001)).toEqual({
+        blockNumber: 5001,
+        hash: '0x1'
+      });
+      expect(await store.getLastBlock(INDEXER)).toEqual({
+        blockNumber: 5001,
+        hash: '0x1'
+      });
+      expect(await store.getLastBlock('OTHER', 9000)).toEqual({
+        blockNumber: 5000,
+        hash: '0xa'
+      });
+      expect(await store.getLastBlock(INDEXER, 4999)).toBeNull();
+    });
+
+    it('should only remove future blocks of the given indexer', async () => {
+      await store.removeFutureData(INDEXER, 5000);
+
+      expect(await store.getBlockHash(INDEXER, 5000)).toEqual('0x0');
+      expect(await store.getBlockHash(INDEXER, 5001)).toBeNull();
+      expect(await store.getBlockHash('OTHER', 5000)).toEqual('0xa');
+
+      await store.removeFutureData(INDEXER, 4000);
+
+      expect(await store.getBlockHash(INDEXER, 5000)).toBeNull();
+      expect(await store.getBlockHash('OTHER', 5000)).toEqual('0xa');
+
+      await store.setBlockHash(INDEXER, 5000, '0x0');
+      await store.setBlockHash(INDEXER, 5001, '0x1');
+    });
+
     it('should remove blocks', async () => {
       await store.removeBlocks('OTHER');
 

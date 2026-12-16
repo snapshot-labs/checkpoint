@@ -9,6 +9,7 @@ import { Logger } from '../utils/logger';
 export type Instance = {
   config: CheckpointConfig;
   opts?: CheckpointOptions;
+  isRangePolling?: boolean;
   getCurrentSources(blockNumber: number): ContractSourceConfig[];
   setBlockHash(blockNum: number, hash: string);
   setLastIndexedBlock(blockNum: number);
@@ -69,6 +70,11 @@ export class BaseProvider {
 
   getLatestBlockNumber(): Promise<number> {
     throw new Error('getLatestBlockNumber method was not defined');
+  }
+
+  /** Needed for range polling. */
+  getLatestBlock(): Promise<{ blockNumber: number; hash: string }> {
+    throw new Error('getLatestBlock method was not defined');
   }
 
   getBlockHash(blockNumber: number): Promise<string> {
