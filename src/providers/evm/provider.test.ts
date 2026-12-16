@@ -260,13 +260,15 @@ describe('getCheckpointsRange', () => {
   });
 
   const BLOCK = { number: '0x5', hash: '0x0b', transactions: [] };
-  const createLog = (address: string, blockHash: string) => ({
+  const createLog = (address: string, blockHash: string, extra = {}) => ({
     address,
     blockNumber: '0x5',
     blockHash,
+    logIndex: '0x0',
     transactionHash: '0x01',
     topics: [keccak256(stringToBytes('Event()'))],
-    data: '0x'
+    data: '0x',
+    ...extra
   });
 
   it('should fetch the logs by block hash when the preloaded ones are from another block', async () => {
@@ -354,6 +356,145 @@ describe('getCheckpointsRange', () => {
 
     byHash = '0x0a';
     await expect(handle(true)).rejects.toThrow('logs are from another block');
+  });
+
+  describe('checkHandledLogs', () => {
+    const OTHER = `${SOURCE.contract.slice(0, -1)}2`;
+    const handled = createLog(SOURCE.contract, '0x0b');
+    let logs: unknown[];
+
+    /** A provider that handled `handled` in block 5 of the range 1 to 10. */
+    async function handle(
+      isRangePolling = true,
+      settledBlock = 0,
+      Provider = EvmProvider
+    ) {
+      logs = [handled];
+      fetchSpy = mockNetwork(() => logs, BLOCK).fetchSpy;
+
+      const params = createParams(isRangePolling);
+      const provider = new Provider({
+        ...params,
+        instance: {
+          ...params.instance,
+          settledBlock,
+          getCurrentSources: (block: number) =>
+            block >= 5 ? [{ ...SOURCE, start: 5 }] : []
+        } as unknown as Instance
+      });
+      await provider.getCheckpointsRange(1, 10);
+      await provider.processBlock(5, null);
+
+      return provider;
+    }
+
+    it('should return the first block where the handled logs differ from the chain', async () => {
+      for (const [chain, block] of [
+        [[handled], null],
+        // the same hash in other letter case
+        [[createLog(SOURCE.contract, '0x0B')], null],
+        // logs no source handles: another contract, another event, a block
+        // before the start of the source
+        [[handled, createLog(OTHER, '0x0b', { logIndex: '0x1' })], null],
+        [
+          [
+            handled,
+            createLog(SOURCE.contract, '0x0b', { logIndex: '0x1', topics: [] })
+          ],
+          null
+        ],
+        // a log without a transaction, which is never handled
+        [
+          [
+            handled,
+            createLog(SOURCE.contract, '0x0b', {
+              logIndex: '0x1',
+              transactionHash: null
+            })
+          ],
+          null
+        ],
+        [
+          [handled, createLog(SOURCE.contract, '0x0c', { blockNumber: '0x4' })],
+          null
+        ],
+        // a handled log that the chain does not have
+        [[], 5],
+        // a handled log that is from a replaced block
+        [[createLog(SOURCE.contract, '0x0c')], 5],
+        // logs that were not handled
+        [[handled, createLog(SOURCE.contract, '0x0b', { logIndex: '0x1' })], 5],
+        [
+          [
+            handled,
+            createLog(SOURCE.contract, '0x0d', { blockNumber: '0x7' }),
+            createLog(SOURCE.contract, '0x0c', { blockNumber: '0x6' })
+          ],
+          6
+        ]
+      ] as const) {
+        const provider = await handle();
+        logs = [...chain];
+
+        expect(await provider.checkHandledLogs(1, 10, new Set())).toBe(block);
+        fetchSpy?.mockRestore();
+      }
+    });
+
+    it('should leave out the blocks that were rolled back for a difference before', async () => {
+      const provider = await handle();
+      logs = [
+        createLog(SOURCE.contract, '0x0d', { blockNumber: '0x7' }),
+        createLog(SOURCE.contract, '0x0c', { blockNumber: '0x6' })
+      ];
+
+      expect(await provider.checkHandledLogs(1, 10, new Set([5, 6]))).toBe(7);
+    });
+
+    it('should forget the handled logs of checked blocks', async () => {
+      const provider = await handle();
+
+      expect(await provider.checkHandledLogs(6, 10, new Set())).toBe(null);
+      expect(await provider.checkHandledLogs(1, 10, new Set())).toBe(null);
+      // nothing is known about block 5 any more
+      expect(await provider.checkHandledLogs(1, 10, new Set())).toBe(5);
+    });
+
+    it('should forget the handled logs of blocks that are fetched or handled again', async () => {
+      for (const forget of [
+        (provider: EvmProvider) => provider.getCheckpointsRange(5, 10),
+        (provider: EvmProvider) => provider.processBlock(5, null)
+      ]) {
+        const provider = await handle();
+        expect(provider['handledLogs'].size).toBe(1);
+        logs = [];
+
+        await forget(provider);
+
+        expect([...(provider['handledLogs'].get(5) ?? [])]).toEqual([]);
+        fetchSpy?.mockRestore();
+      }
+
+      // a range above the block leaves it
+      const provider = await handle();
+      await provider.getCheckpointsRange(6, 10);
+      expect(provider['handledLogs'].size).toBe(1);
+      fetchSpy?.mockRestore();
+
+      // a long range from HyperSync is a catch-up: nothing is left to check
+      const hyperSync = await handle(true, 0, HyperSyncEvmProvider);
+      expect(hyperSync['handledLogs'].size).toBe(1);
+      await hyperSync.getCheckpointsRange(6, 1006);
+      expect(hyperSync['handledLogs'].size).toBe(0);
+    });
+
+    it('should only keep the handled logs of blocks that are not settled, with range polling', async () => {
+      expect((await handle(true, 4))['handledLogs'].size).toBe(1);
+      fetchSpy?.mockRestore();
+      expect((await handle(true, 5))['handledLogs'].size).toBe(0);
+      fetchSpy?.mockRestore();
+      expect((await handle(false))['handledLogs'].size).toBe(0);
+    });
   });
 
   it('should only set a timeout on short range requests with range polling', async () => {

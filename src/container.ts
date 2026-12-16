@@ -72,6 +72,17 @@ export class Container implements Instance {
   private preloadStep: number = BLOCK_PRELOAD_START_RANGE;
   private preloadedBlocks: number[] = [];
   private preloadEndBlock = 0;
+  /**
+   * Range polling: the logs handled up to this block were compared with the
+   * chain once it had settled, were fetched far behind the head, or were
+   * handled before this process started.
+   */
+  public settledBlock = 0;
+  /**
+   * Blocks not settled yet that were rolled back for a difference: a second
+   * time would never end.
+   */
+  private disputedBlocks = new Set<number>();
 
   private lastPurgeBlock: number | null = null;
   private lastFlushAt = Date.now();
@@ -272,6 +283,8 @@ export class Container implements Instance {
       : (await this.indexer.getProvider().getLatestBlockNumber()) -
         BLOCK_PRELOAD_OFFSET;
 
+    this.settledBlock = blockNum - 1;
+
     return this.process(blockNum);
   }
 
@@ -350,6 +363,12 @@ export class Container implements Instance {
    * `blockNumber`: the process stopped in the middle of that range. If the
    * node does not have the stored block, the poll fails and is tried again: a
    * missing block says nothing about the chain.
+   *
+   * A logs query by range does not say which fork answered it, so the hash
+   * check cannot see an event that was never returned. Once blocks are far
+   * enough behind the head to count as final, the logs handled for them are
+   * compared with the chain, and the indexer rolls back to before the first
+   * block where they differ.
    */
   private async pollRange(blockNumber: number) {
     const provider = this.indexer.getProvider();
@@ -369,16 +388,43 @@ export class Container implements Instance {
       (stored.blockNumber >= blockNumber ||
         (await provider.getBlockHash(stored.blockNumber)) !== stored.hash)
     ) {
-      const nextBlock = await this.handleReorg(
-        Math.min(stored.blockNumber, blockNumber)
+      return this.rollBack(Math.min(stored.blockNumber, blockNumber));
+    }
+
+    const isFarBehind = latest.blockNumber - lastBlock > MAX_HEAD_RANGE;
+    const settledTo = Math.min(
+      lastBlock,
+      latest.blockNumber - BLOCK_PRELOAD_OFFSET
+    );
+    const unchecked = settledTo - this.settledBlock;
+    if (unchecked >= BLOCK_PRELOAD_OFFSET || (isFarBehind && unchecked > 0)) {
+      for (const block of this.disputedBlocks) {
+        if (block <= this.settledBlock) this.disputedBlocks.delete(block);
+      }
+
+      const block = await provider.checkHandledLogs(
+        this.settledBlock + 1,
+        settledTo,
+        this.disputedBlocks
       );
-      this.preloadEndBlock = nextBlock - 1;
-      return nextBlock;
+      this.settledBlock = settledTo;
+
+      if (block !== null) {
+        this.log.error(
+          { blockNumber: block },
+          'handled logs differ from the chain'
+        );
+        this.disputedBlocks.add(block);
+
+        // Every block before it was compared: nothing else is done again.
+        return this.rollBack(block, true);
+      }
     }
 
     // Far behind: catch up like the initial preload, short of the head.
-    if (latest.blockNumber - lastBlock > MAX_HEAD_RANGE) {
+    if (isFarBehind) {
       this.preloadEndBlock = latest.blockNumber - BLOCK_PRELOAD_OFFSET;
+      this.settledBlock = this.preloadEndBlock;
       return blockNumber;
     }
 
@@ -395,6 +441,15 @@ export class Container implements Instance {
     this.preloadEndBlock = latest.blockNumber;
 
     return blockNumber;
+  }
+
+  /** Range polling: rolls back and returns the block to continue from. */
+  private async rollBack(blockNumber: number, isPreviousBlockGood = false) {
+    const nextBlock = await this.handleReorg(blockNumber, isPreviousBlockGood);
+    this.preloadEndBlock = nextBlock - 1;
+    this.settledBlock = Math.min(this.settledBlock, nextBlock - 1);
+
+    return nextBlock;
   }
 
   private async process(startBlockNumber: number) {
@@ -598,7 +653,7 @@ export class Container implements Instance {
     }
   }
 
-  private async handleReorg(blockNumber: number) {
+  private async handleReorg(blockNumber: number, isPreviousBlockGood = false) {
     this.log.info({ blockNumber }, 'handling reorg');
 
     await this.flushBuffer(blockNumber);
@@ -609,7 +664,7 @@ export class Container implements Instance {
     const maxGap = this.isRangePolling ? MAX_HEAD_RANGE : 0;
 
     let current = blockNumber - 1;
-    let lastGoodBlock: null | number = null;
+    let lastGoodBlock: null | number = isPreviousBlockGood ? current : null;
     while (lastGoodBlock === null) {
       try {
         const stored = await this.store.getLastBlock(this.indexerName, current);
@@ -661,10 +716,21 @@ export class Container implements Instance {
                 )
               });
           }
-        });
 
-        // TODO: when we have full transaction support, we should include this in the transaction
-        await this.store.removeFutureData(this.indexerName, lastGoodBlock);
+          // In the same transaction: a crash in between would leave the
+          // progress above entities that are gone.
+          await this.store.removeFutureData(
+            this.indexerName,
+            lastGoodBlock,
+            trx
+          );
+
+          // The logs before this block were compared, the stored hashes were
+          // not: a later rollback must not walk back through them.
+          if (isPreviousBlockGood) {
+            await this.store.removeBlocks(this.indexerName, trx);
+          }
+        });
 
         break;
       } catch (err) {

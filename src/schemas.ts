@@ -27,12 +27,17 @@ export const checkpointConfigSchema = z.object({
    * block costs many requests. EVM only. Ignored when tx_fn, global_events or
    * optimistic_indexing is used.
    *
-   * The node must answer the requests of one poll from one view of the chain,
-   * and refuse a logs query for a range it does not fully have. A load
-   * balancer over nodes at different heights or on different forks can lose
-   * events. After a reorg the blocks since the previous poll are handled
-   * again, so writers must not have side effects outside the entities. The
-   * checkpoints list is not used.
+   * The node must refuse a logs query for a range it does not fully have. A
+   * load balancer over nodes on different forks can answer a range from the
+   * wrong one: the logs handled at the head are compared with the chain once
+   * they are 50 blocks behind it, and the indexer rolls back to the block
+   * before the first difference. A process that stops before that does not
+   * compare its last blocks.
+   *
+   * After a reorg the blocks since the previous poll are handled again, after
+   * a difference up to 150 blocks: state_retention_blocks must be larger, and
+   * writers must not have side effects outside the entities. The checkpoints
+   * list is not used.
    */
   range_polling: z.boolean().optional(),
   start: z.number().gte(0).optional(),
