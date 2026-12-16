@@ -579,6 +579,13 @@ export class EvmProvider extends BaseProvider {
       events = events.concat(chunkEvents);
     }
 
-    return events;
+    // A contract that is in two chunks can return the same log twice.
+    const seen = new Set<string>();
+    return events.filter(event => {
+      if (event.blockHash === null || event.logIndex === null) return true;
+
+      const key = `${event.blockHash}-${event.logIndex}`;
+      return !seen.has(key) && seen.add(key);
+    });
   }
 }

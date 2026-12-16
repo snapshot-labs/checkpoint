@@ -49,6 +49,34 @@ describe('getRangeHint', () => {
       });
     });
 
+    it('should not return a range that would skip blocks or never end', () => {
+      for (const [from, to] of [
+        ['0x3e9', '0x4cf'], // starts after the current range
+        ['0x3e7', '0x4cf'], // starts before the current range
+        ['0x3e8', '0x7d0'], // does not end earlier
+        ['0x3e8', '0x3e7'] // ends before it starts
+      ]) {
+        expect(
+          getRangeHint(
+            new CustomJsonRpcError('Block range too large', -32005, {
+              from,
+              to
+            }),
+            { from: 1000, to: 2000 }
+          )
+        ).toEqual(null);
+      }
+    });
+
+    it('should not return range if there is no data', () => {
+      expect(
+        getRangeHint(
+          new CustomJsonRpcError('Limit exceeded', -32005, undefined),
+          { from: 1000, to: 2000 }
+        )
+      ).toEqual(null);
+    });
+
     it('should not return range if data is invalid', () => {
       const infuraError = new CustomJsonRpcError(
         'Block range too large',
@@ -101,7 +129,7 @@ describe('getRangeHint', () => {
       });
     });
 
-    it('should round up', () => {
+    it('should round down', () => {
       const ankrError = new CustomJsonRpcError(
         'Block range is too large',
         -32062,
@@ -115,7 +143,7 @@ describe('getRangeHint', () => {
 
       expect(result).toEqual({
         from: 1000,
-        to: 1251
+        to: 1250
       });
     });
   });
@@ -139,7 +167,7 @@ describe('getRangeHint', () => {
       });
     });
 
-    it('should round up', () => {
+    it('should round down', () => {
       const edgeError = new CustomJsonRpcError(
         'getLogs request exceeded max allowed range',
         -32012,
@@ -153,11 +181,11 @@ describe('getRangeHint', () => {
 
       expect(result).toEqual({
         from: 1000,
-        to: 1251
+        to: 1250
       });
     });
 
-    it('should return null when range can not be shrunk further', () => {
+    it('should shrink a range down to one block and no further', () => {
       const edgeError = new CustomJsonRpcError(
         'getLogs request exceeded max allowed range',
         -32012,
@@ -169,7 +197,7 @@ describe('getRangeHint', () => {
           from: 1000,
           to: 1001
         })
-      ).toEqual(null);
+      ).toEqual({ from: 1000, to: 1000 });
 
       expect(
         getRangeHint(edgeError, {

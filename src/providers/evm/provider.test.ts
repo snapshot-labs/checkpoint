@@ -115,3 +115,40 @@ describe('HyperSyncEvmProvider.processBlock', () => {
     expect(errorSpy).not.toHaveBeenCalled();
   });
 });
+
+describe('EvmProvider.getCheckpointsRange', () => {
+  it('should return a log once when its contract is in two chunks of sources', async () => {
+    const CONTRACT = '0x0000000000000000000000000000000000000001';
+    const { params } = await createProviderFixture({
+      result: [
+        {
+          address: CONTRACT,
+          blockNumber: '0x5',
+          blockHash: '0x0a',
+          logIndex: '0x0',
+          transactionHash: '0x01',
+          topics: [],
+          data: '0x'
+        }
+      ]
+    });
+    // 21 sources are fetched in two chunks, and the node returns the log to both
+    const sources = Array.from({ length: 21 }, () => ({
+      contract: CONTRACT,
+      start: 1,
+      events: [{ name: 'Event()', fn: 'fn' }]
+    }));
+    const provider = new EvmProvider({
+      ...params,
+      instance: {
+        ...params.instance,
+        getCurrentSources: () => sources
+      } as unknown as Instance
+    });
+
+    expect(await provider.getCheckpointsRange(1, 10)).toEqual([
+      { blockNumber: 5, contractAddress: CONTRACT }
+    ]);
+    expect(provider['logsCache'].get(5n)).toHaveLength(1);
+  });
+});

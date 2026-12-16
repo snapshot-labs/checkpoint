@@ -173,19 +173,29 @@ export class Container implements Instance {
     );
 
     if (existingTemplate) return;
-    this.activeTemplates.push({
+    const activeTemplate = {
       template: name,
       contractAddress: contract,
       startBlock: start
-    });
+    };
+    this.activeTemplates.push(activeTemplate);
 
     if (persist) {
-      await this.store.insertTemplateSource(
-        this.indexerName,
-        contract,
-        start,
-        name
-      );
+      try {
+        await this.store.insertTemplateSource(
+          this.indexerName,
+          contract,
+          start,
+          name
+        );
+      } catch (err) {
+        // The next try has to add the source again.
+        this.activeTemplates.splice(
+          this.activeTemplates.indexOf(activeTemplate),
+          1
+        );
+        throw err;
+      }
     }
 
     this.addSource({
