@@ -208,9 +208,10 @@ export class CheckpointsStore {
 
   public async removeFutureData(
     indexer: string,
-    blockNumber: number
+    blockNumber: number,
+    knex: Knex = this.knex
   ): Promise<void> {
-    return this.knex.transaction(async trx => {
+    return knex.transaction(async trx => {
       await trx
         .table(Table.Metadata)
         .insert({
@@ -289,8 +290,11 @@ export class CheckpointsStore {
     };
   }
 
-  public async removeBlocks(indexer: string): Promise<void> {
-    return this.knex(Table.Blocks).where(Fields.Blocks.Indexer, indexer).del();
+  public async removeBlocks(
+    indexer: string,
+    knex: Knex = this.knex
+  ): Promise<void> {
+    return knex(Table.Blocks).where(Fields.Blocks.Indexer, indexer).del();
   }
 
   public async setMetadata(

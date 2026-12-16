@@ -50,6 +50,11 @@ export class EvmProvider extends BaseProvider {
   private readonly writers: Record<string, Writer>;
   private sourceHashes = new Map<string, string>();
   protected logsCache = new Map<bigint, Log[]>();
+  /**
+   * Range polling: the logs handled per block that is not settled yet, until
+   * they are checked.
+   */
+  protected handledLogs = new Map<number, Set<string>>();
 
   constructor({
     instance,
@@ -103,6 +108,8 @@ export class EvmProvider extends BaseProvider {
   async processBlock(blockNumber: number, parentHash: string | null) {
     let block: Block | null = null;
     let eventsData: EventsData;
+
+    this.handledLogs.delete(blockNumber);
 
     const skipBlockFetching = this.instance.opts?.skipBlockFetching ?? false;
     const hasPreloadedBlockEvents =
@@ -275,6 +282,13 @@ export class EvmProvider extends BaseProvider {
                     'failed to parse event'
                   );
                 }
+              }
+
+              if (
+                this.instance.isRangePolling &&
+                blockNumber > (this.instance.settledBlock ?? -1)
+              ) {
+                this.addLog(this.handledLogs, blockNumber, log);
               }
 
               await this.writers[sourceEvent.fn]({
@@ -518,8 +532,14 @@ export class EvmProvider extends BaseProvider {
     toBlock: number
   ): Promise<CheckpointRecord[]> {
     // With range polling logs left from an earlier range can be from a
-    // replaced block.
-    if (this.instance.isRangePolling) this.logsCache.clear();
+    // replaced block, and so can the logs handled from this block on.
+    if (this.instance.isRangePolling) {
+      this.logsCache.clear();
+
+      for (const blockNumber of this.handledLogs.keys()) {
+        if (blockNumber >= fromBlock) this.handledLogs.delete(blockNumber);
+      }
+    }
 
     const events = await this.getLogsForSources({
       fromBlock,
@@ -541,6 +561,61 @@ export class EvmProvider extends BaseProvider {
       blockNumber: Number(log.blockNumber),
       contractAddress: log.address
     }));
+  }
+
+  async checkHandledLogs(
+    fromBlock: number,
+    toBlock: number,
+    except: Set<number>
+  ) {
+    const sources = this.instance.getCurrentSources(toBlock);
+    const logs = await this.getLogsForSources({ fromBlock, toBlock, sources });
+
+    const chainLogs = new Map<number, Set<string>>();
+    for (const log of logs) {
+      const blockNumber = Number(log.blockNumber);
+      const isHandled = sources.some(
+        source =>
+          source.start <= blockNumber &&
+          this.compareAddress(source.contract, log.address) &&
+          source.events.some(
+            event => this.getEventHash(event.name) === log.topics[0]
+          )
+      );
+
+      if (isHandled && log.transactionHash !== null) {
+        this.addLog(chainLogs, blockNumber, log);
+      }
+    }
+
+    let firstBlock: number | null = null;
+    for (let blockNumber = toBlock; blockNumber >= fromBlock; blockNumber--) {
+      const handled = this.handledLogs.get(blockNumber);
+      const chain = chainLogs.get(blockNumber);
+      this.handledLogs.delete(blockNumber);
+
+      if (
+        !except.has(blockNumber) &&
+        ((handled?.size ?? 0) !== (chain?.size ?? 0) ||
+          [...(chain ?? [])].some(log => !handled?.has(log)))
+      ) {
+        firstBlock = blockNumber;
+      }
+    }
+
+    return firstBlock;
+  }
+
+  private addLog(
+    logs: Map<number, Set<string>>,
+    blockNumber: number,
+    log: Log
+  ) {
+    if (!logs.has(blockNumber)) logs.set(blockNumber, new Set());
+
+    logs
+      .get(blockNumber)
+      ?.add(`${log.blockHash?.toLowerCase()}-${log.logIndex}`);
   }
 
   getEventHash(eventName: string) {

@@ -130,7 +130,10 @@ export class HyperSyncEvmProvider extends EvmProvider {
         return super.getCheckpointsRange(fromBlock, toBlock);
       }
 
+      // A long range is a catch-up: what was handled before is checked or
+      // rolled back.
       this.logsCache.clear();
+      this.handledLogs.clear();
     }
 
     const sources = this.instance.getCurrentSources(toBlock);

@@ -59,7 +59,7 @@ class Chain {
 }
 
 type Step = (chain: Chain) => void;
-type Request = 'latest' | 'hash' | 'range' | 'block';
+type Request = 'latest' | 'hash' | 'range' | 'block' | 'check';
 type Row = { block: number; event: string };
 
 type Options = {
@@ -80,6 +80,17 @@ type Options = {
    * source. With `fails` the block fails once after adding the source.
    */
   template?: { at: number; start: number; blocks: number[]; fails?: boolean };
+  /**
+   * The node answers the `at`-th range request (every one without `at`) from
+   * another fork: `change` edits the events it returns for the last 50 blocks
+   * of the chain, the only ones forks can differ on.
+   */
+  fork?: {
+    at?: number;
+    change: (events: Map<number, string>, blocks: number[]) => void;
+  };
+  /** A block whose handled logs differ from the chain in every check. */
+  disputed?: number;
 };
 
 /**
@@ -113,12 +124,22 @@ buffer.reset = () => {
 class FakeProvider extends BaseProvider {
   ranges: [number, number][] = [];
   processed: number[] = [];
-  /** Whether the hook, the crash and the failure of the options happened. */
-  fired = { hook: false, crash: false, failure: false };
+  /**
+   * Whether the hook, the crash and the failure of the options happened, and
+   * whether a range answer was changed by the fork.
+   */
+  fired = { hook: false, crash: false, failure: false, fork: false };
   done: Promise<void>;
   private finish!: () => void;
-  requests = { latest: 0, hash: 0, range: 0, block: 0 };
+  requests = { latest: 0, hash: 0, range: 0, block: 0, check: 0 };
+  checks: [number, number][] = [];
+  /** The blocks each check was told to leave out. */
+  excepts: number[][] = [];
+  /** The blocks the checks reported, and how many blocks each one undoes. */
+  differences: number[] = [];
+  depths: number[] = [];
   private preloaded = new Map<number, string[]>();
+  private handled = new Map<number, string[]>();
 
   constructor(
     instance: Instance,
@@ -153,7 +174,7 @@ class FakeProvider extends BaseProvider {
     }
     if (hook?.on === kind && hook.at === count) {
       this.fired.hook = true;
-      hook.run(this.chain);
+      await hook.run(this.chain);
     }
   }
 
@@ -194,8 +215,12 @@ class FakeProvider extends BaseProvider {
 
   async getCheckpointsRange(fromBlock: number, toBlock: number) {
     this.ranges.push([fromBlock, toBlock]);
-    // like the EVM provider, which drops the logs of an earlier range
+    // like the EVM provider, which drops the logs of an earlier range and
+    // what it handled from this block on
     if (this.options.rangePolling) this.preloaded.clear();
+    for (const block of this.handled.keys()) {
+      if (block >= fromBlock) this.handled.delete(block);
+    }
     await this.request('range');
     if (toBlock > this.chain.head) {
       // the chain got shorter: time passes while the request is retried
@@ -206,9 +231,29 @@ class FakeProvider extends BaseProvider {
     const hasChild = this.instance
       .getCurrentSources(toBlock)
       .some(source => source.contract === CHILD);
+    const { fork } = this.options;
+    const events = new Map(this.chain.events);
+    if (fork && (fork.at ?? this.requests.range) === this.requests.range) {
+      const blocks: number[] = [];
+      for (let block = fromBlock; block <= toBlock; block++) {
+        if (block > this.chain.head - 50) blocks.push(block);
+      }
+      const changed = new Map(events);
+      if (blocks.length > 0) fork.change(changed, blocks);
+
+      for (const block of blocks) {
+        const event = changed.get(block);
+        if (event === events.get(block)) continue;
+
+        this.fired.fork = true;
+        if (event) events.set(block, event);
+        else events.delete(block);
+      }
+    }
+
     const checkpoints: { blockNumber: number; contractAddress: string }[] = [];
     for (let block = fromBlock; block <= toBlock; block++) {
-      const event = this.chain.events.get(block);
+      const event = events.get(block);
       if (!event) continue;
       if (this.options.template?.blocks.includes(block) && !hasChild) continue;
 
@@ -217,6 +262,42 @@ class FakeProvider extends BaseProvider {
     }
 
     return checkpoints;
+  }
+
+  async checkHandledLogs(
+    fromBlock: number,
+    toBlock: number,
+    except: Set<number>
+  ) {
+    this.checks.push([fromBlock, toBlock]);
+    this.excepts.push([...except]);
+    await this.request('check');
+
+    const hasChild = this.instance
+      .getCurrentSources(toBlock)
+      .some(source => source.contract === CHILD);
+    let firstBlock: number | null = null;
+    for (let block = toBlock; block >= fromBlock; block--) {
+      const event = this.chain.events.get(block);
+      const isHidden =
+        this.options.template?.blocks.includes(block) && !hasChild;
+      const handled = this.handled.get(block) ?? [];
+      this.handled.delete(block);
+
+      if (
+        !except.has(block) &&
+        (handled.join() !== (event && !isHidden ? event : '') ||
+          block === this.options.disputed)
+      ) {
+        firstBlock = block;
+      }
+    }
+    if (firstBlock !== null) {
+      this.differences.push(firstBlock);
+      this.depths.push((await getLastIndexedBlock(current)) - firstBlock + 1);
+    }
+
+    return firstBlock;
   }
 
   async processBlock(blockNumber: number, parentHash: string | null) {
@@ -246,6 +327,10 @@ class FakeProvider extends BaseProvider {
     }
 
     this.processed.push(blockNumber);
+    // like the EVM provider, which keeps nothing for settled blocks
+    if (blockNumber > (this.instance.settledBlock ?? -1)) {
+      this.handled.set(blockNumber, events);
+    }
     current.pending.push(
       ...events.map(event => ({ block: blockNumber, event }))
     );
@@ -293,10 +378,10 @@ async function createEnv() {
 
   const env: Env = { db, store, indexed: [], pending: [], rollbacks: [] };
   const removeFutureData = store.removeFutureData.bind(store);
-  store.removeFutureData = async (indexer, blockNumber) => {
+  store.removeFutureData = async (indexer, blockNumber, trx) => {
     env.rollbacks.push(blockNumber);
     env.indexed = env.indexed.filter(row => row.block <= blockNumber);
-    return removeFutureData(indexer, blockNumber);
+    return removeFutureData(indexer, blockNumber, trx);
   };
   current = env;
   setSystemTime();
@@ -460,7 +545,8 @@ describe('Container', () => {
         latest: 4,
         hash: 3,
         range: 4,
-        block: 7
+        block: 7,
+        check: 0
       });
     });
 
@@ -807,6 +893,270 @@ describe('Container', () => {
         ]);
       });
     }
+
+    describe('settled check', () => {
+      const grow: Step[] = Array(5).fill((c: Chain) => c.mine(30));
+
+      it('compares the logs handled at the head with the chain once they are 50 blocks behind', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+
+        const provider = await run(
+          env,
+          chain,
+          [c => c.mine(10, [5]), ...grow],
+          { rangePolling: true }
+        );
+
+        await expectCanonical(env, chain);
+        expect(env.rollbacks).toEqual([]);
+        expect(provider.checks).toEqual([
+          [1, 60],
+          [61, 120]
+        ]);
+      });
+
+      it('waits until 50 blocks are 50 blocks behind the head', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+
+        // heads 40, 49, 99 and 100: the blocks up to 49 are handled when the
+        // head is 99, and block 50 is the 50th one behind the head at 100
+        const provider = await run(
+          env,
+          chain,
+          [() => {}, c => c.mine(9), c => c.mine(50), c => c.mine(1), ...quiet],
+          { rangePolling: true }
+        );
+
+        expect(provider.checks).toEqual([[1, 50]]);
+      });
+
+      it('rolls back to the block before the first difference when a range was answered from another fork', async () => {
+        for (const [change, block] of [
+          // an event is missing
+          [(events: Map<number, string>) => events.delete(45), 45],
+          // an event is from a replaced block
+          [(events: Map<number, string>) => events.set(45, 'replaced'), 45],
+          // an event is in a block that has none
+          [(events: Map<number, string>) => events.set(44, 'replaced'), 44]
+        ] as const) {
+          const env = await createEnv();
+          const chain = createChain();
+
+          const provider = await run(
+            env,
+            chain,
+            [c => c.mine(10, [5]), ...grow],
+            { rangePolling: true, fork: { change } }
+          );
+
+          expect(provider.fired.fork).toBe(true);
+          expect(provider.differences).toEqual([block]);
+          expect(env.rollbacks).toEqual([block - 1]);
+          // the events before the difference are not handled again
+          expect(provider.processed.filter(b => b === 5)).toHaveLength(1);
+          await expectCanonical(env, chain);
+        }
+      });
+
+      it('does not check blocks fetched far behind the head', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+        chain.mine(200, [100]);
+
+        const provider = await run(env, chain, grow, { rangePolling: true });
+
+        await expectCanonical(env, chain);
+        expect(provider.ranges[0]).toEqual([1, 220]);
+        expect(provider.checks[0]).toEqual([221, 280]);
+      });
+
+      it('checks what is left before catching up after falling behind', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+
+        const provider = await run(
+          env,
+          chain,
+          [c => c.mine(5, [3]), c => c.mine(300), () => {}, () => {}],
+          {
+            rangePolling: true,
+            fork: { change: events => events.delete(43) }
+          }
+        );
+
+        // fewer than 50 blocks: they would not be checked yet at the head
+        expect(provider.checks).toEqual([[1, 45]]);
+        expect(env.rollbacks).toEqual([42]);
+        await expectCanonical(env, chain);
+      });
+
+      it('forgets the stored hashes below the difference, which were not compared', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+        let updated = 0;
+
+        // the stored hash of block 40 is from an abandoned fork, and passed
+        // its check on a node that was still on that fork
+        const provider = await run(
+          env,
+          chain,
+          [() => {}, c => c.mine(10, [5]), ...grow],
+          {
+            rangePolling: true,
+            fork: { change: events => events.delete(45) },
+            hook: {
+              on: 'check',
+              at: 1,
+              run: async () => {
+                updated = await env
+                  .db(Table.Blocks)
+                  .where({ indexer: INDEXER, block_number: 40 })
+                  .update({ hash: 'abandoned' });
+              }
+            }
+          }
+        );
+
+        expect(updated).toBe(1);
+        expect(provider.differences).toEqual([45]);
+        // no second rollback, from block 40 to the stored block before it
+        expect(env.rollbacks).toEqual([44]);
+        expect((await getStoredBlocks(env))[0]).toBe(44);
+        await expectCanonical(env, chain);
+      });
+
+      it('undoes the progress in the transaction of the rollback', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+
+        // the first rollback fails after the progress was moved back
+        const progress: (number | null)[] = [];
+        const removeFutureData = env.store.removeFutureData;
+        env.store.removeFutureData = async (indexer, blockNumber, trx) => {
+          progress.push(
+            await new CheckpointsStore(trx ?? env.db, log).getMetadataNumber(
+              INDEXER,
+              MetadataId.LastIndexedBlock
+            )
+          );
+          await removeFutureData(indexer, blockNumber, trx);
+          if (progress.length === 1) throw new Error('connection lost');
+        };
+
+        await run(env, chain, [c => c.mine(10, [5]), ...grow], {
+          rangePolling: true,
+          fork: { change: events => events.delete(45) }
+        });
+
+        // the second try starts from the progress the first one found
+        expect(progress).toEqual([80, 80]);
+        expect(env.rollbacks).toEqual([44, 44]);
+        await expectCanonical(env, chain);
+      });
+
+      it('handles the earlier events of a source added with a start block in the past', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+
+        // the writer of block 48 adds CHILD from block 44, which has an event
+        const provider = await run(
+          env,
+          chain,
+          [c => c.mine(10, [4, 8]), ...grow],
+          {
+            rangePolling: true,
+            template: { at: 48, start: 44, blocks: [44] }
+          }
+        );
+
+        expect(provider.differences).toEqual([44]);
+        expect(env.rollbacks).toEqual([43]);
+        await expectCanonical(env, chain);
+      });
+
+      it('rolls back once for a block that still differs, and still for another block of the same check', async () => {
+        const env = await createEnv();
+        const chain = createChain();
+
+        // block 95 differs in every check, and the event of block 115 is
+        // missing from every range answered while it is near the head: the
+        // first time, and when it is handled again after the rollback for 95
+        const provider = await run(
+          env,
+          chain,
+          Array(23).fill((c: Chain) => c.mine(10, [5])),
+          {
+            rangePolling: true,
+            disputed: 95,
+            fork: { change: events => events.delete(115) }
+          }
+        );
+
+        expect(provider.checks).toEqual([
+          [1, 50],
+          [51, 100],
+          [95, 150],
+          [115, 170],
+          [171, 220]
+        ]);
+        // a block is left out until it is settled
+        expect(provider.excepts).toEqual([[], [], [95], [115], []]);
+        expect(provider.differences).toEqual([95, 115]);
+        expect(env.rollbacks).toEqual([94, 114]);
+        await expectCanonical(env, chain);
+      });
+
+      it(
+        'ends with the events of the chain when ranges are answered from another fork',
+        async () => {
+          const fired = { fork: 0, difference: 0 };
+          const depths: number[] = [];
+
+          for (let seed = 1; seed <= SEEDS; seed++) {
+            const random = mulberry32(seed * 15485863);
+            const int = (max: number) => Math.floor(random() * max);
+            const env = await createEnv();
+            const chain = createChain();
+            const kind = int(3);
+
+            const provider = await run(
+              env,
+              chain,
+              // the fork is over long before the end: every block it touched
+              // is settled, checked and done again by then
+              [...randomSteps(random, 10), ...grow, ...grow, ...settle],
+              {
+                rangePolling: true,
+                fork: {
+                  at: 1 + int(6),
+                  change: (events, blocks) => {
+                    const block = blocks[int(blocks.length)];
+                    if (kind === 0) events.delete(block);
+                    else events.set(block, 'replaced');
+                    if (kind === 2) events.clear();
+                  }
+                }
+              }
+            );
+
+            fired.fork += Number(provider.fired.fork);
+            fired.difference += Number(provider.differences.length > 0);
+            depths.push(...provider.depths);
+            await expectCanonical(env, chain, seed);
+            await env.db.destroy();
+          }
+
+          expect(fired.fork).toBeGreaterThan(SEEDS / 5);
+          expect(fired.difference).toBeGreaterThan(SEEDS / 5);
+          // the limit state_retention_blocks is documented against
+          expect(Math.max(...depths)).toBeLessThan(150);
+          if (process.env.SEEDS) console.log(fired, Math.max(...depths));
+        },
+        FUZZ_TIMEOUT
+      );
+    });
 
     it('is ignored with tx_fn, global_events or optimistic_indexing', async () => {
       const env = await createEnv();

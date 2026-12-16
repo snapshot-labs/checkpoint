@@ -10,6 +10,8 @@ export type Instance = {
   config: CheckpointConfig;
   opts?: CheckpointOptions;
   isRangePolling?: boolean;
+  /** Range polling: blocks up to this one need no check of their logs. */
+  settledBlock?: number;
   getCurrentSources(blockNumber: number): ContractSourceConfig[];
   setBlockHash(blockNum: number, hash: string);
   setLastIndexedBlock(blockNum: number);
@@ -94,6 +96,21 @@ export class BaseProvider {
     throw new Error(
       `processPool method was not defined when fetching pool for block ${blockNumber}`
     );
+  }
+
+  /**
+   * Range polling: compares the logs handled for these blocks with the logs
+   * the chain has for them now, and returns the first block where they
+   * differ, leaving out the blocks of `except`.
+   */
+  async checkHandledLogs(
+    /* eslint-disable @typescript-eslint/no-unused-vars */
+    fromBlock: number,
+    toBlock: number,
+    except: Set<number>
+    /* eslint-enable @typescript-eslint/no-unused-vars */
+  ) {
+    return null as number | null;
   }
 
   getPreloadRange(): number | null {
